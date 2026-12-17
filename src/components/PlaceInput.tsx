@@ -88,7 +88,7 @@ export default function PlaceInput({ label, value, placeholder, options, onChang
       </div>
       {open && (
         <ul className="place-list" id={`${id}-list`} role="listbox" onMouseDown={e => e.preventDefault()}>
-          {matches.length === 0 && <li className="place-empty">No station matches “{query}”</li>}
+          {matches.length === 0 && <li className="place-empty">“{query}” isn’t in the list. Try the nearest bigger city.</li>}
           {matches.map((o, i) => {
             const header = o.group && o.group !== matches[i - 1]?.group ? o.group : null;
             return [

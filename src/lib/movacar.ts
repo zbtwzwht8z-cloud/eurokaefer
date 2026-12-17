@@ -3,18 +3,21 @@
 //
 // The page is ISR (see app/page.tsx): visitors always get an instant static
 // page, and Next re-fetches this feed in the background at most every
-// REVALIDATE_SECONDS. If a background re-fetch fails we throw, and ISR keeps
+// 10 minutes. If a background re-fetch fails we throw, and ISR keeps
 // serving the last good page instead of replacing it with an error.
 //
 // API notes (verified 2026-09):
-// - One `?size=1000` request returns the whole live inventory (~250 offers).
-//   `?page=N` is ignored by the API; origin-scoped queries add nothing.
+// - One `?size=N` request returns the live inventory, silently cut off at N.
+//   With ~1,250 offers live (2026-12) size=1000 was dropping a fifth, so we
+//   ask for far more than exist. `?page=N` is ignored.
+// - The raw response is >2 MB, over Next's per-fetch cache limit, so the
+//   fetch itself is uncached and the page's own `revalidate` does the work.
 // - JSON:API shape: offers in `data`, stations + prices in `included`.
 
 import type { Coord, Offer, OfferFeed } from './types';
-import { resolvePlace } from './places';
+import { knownCountry, resolvePlace } from './places';
 
-export const REVALIDATE_SECONDS = 600;
+const FEED_SIZE = 5000;
 
 const API = 'https://crowd-api-production-615013621295.europe-west1.run.app/v1/offers';
 const WINDOW_DAYS = 90;
@@ -60,6 +63,13 @@ export function parseFeed(json: { data?: RawOffer[]; included?: RawIncluded[] },
     }
   }
 
+  // Towns we have no entry for take the country of the nearest one we know.
+  const known: Array<[Coord, string]> = [];
+  for (const st of stations.values()) {
+    const country = knownCountry(str(st.city) ?? '');
+    const lat = num(st.latitude), lng = num(st.longitude);
+    if (country && lat != null && lng != null) known.push([[lat, lng], country]);
+  }
   const offers: Offer[] = [];
   for (const raw of json.data ?? []) {
     const a = raw.attributes;
@@ -72,15 +82,17 @@ export function parseFeed(json: { data?: RawOffer[]; included?: RawIncluded[] },
     const dLat = num(d.latitude), dLng = num(d.longitude);
     if (oLat == null || oLng == null || dLat == null || dLng == null) continue;
 
-    const startUtc = str(a.start_date), endUtc = str(a.end_date);
+    const latest = num(a.latest_pickup);
+    const startUtc = str(a.start_date);
+    const endUtc = latest ? new Date(latest * 1000).toISOString() : str(a.end_date);
     if (!startUtc || !endUtc) continue;
     // Pickup window already closed → nobody can book it.
     if (new Date(endUtc).getTime() < nowMs) continue;
 
     const origin: Coord = [oLat, oLng];
     const dest: Coord = [dLat, dLng];
-    const op = resolvePlace(str(o.city) ?? 'Unknown', str(o.alternative_city), origin);
-    const dp = resolvePlace(str(d.city) ?? 'Unknown', str(d.alternative_city), dest);
+    const op = resolvePlace(str(o.city) ?? 'Unknown', str(o.alternative_city), origin, known);
+    const dp = resolvePlace(str(d.city) ?? 'Unknown', str(d.alternative_city), dest, known);
     offers.push({
       id: raw.id,
       offerId: String(a.offer_id ?? raw.id),
@@ -107,6 +119,7 @@ export function parseFeed(json: { data?: RawOffer[]; included?: RawIncluded[] },
       imageUrl: str(a.vehicle_image_url),
       sleeps: num(a.sleeping),
       seats: num(a.seats),
+      minAge: num(a.min_drivers_age),
     });
   }
   return dedupRouteDay(offers);
@@ -132,7 +145,7 @@ function dedupRouteDay(offers: Offer[]): Offer[] {
 export function feedUrl(now = new Date()): string {
   const from = now.toISOString().slice(0, 10);
   const to = new Date(now.getTime() + WINDOW_DAYS * 86_400_000).toISOString().slice(0, 10);
-  return `${API}?pickupDateFrom=${from}&pickupDateTo=${to}&size=1000`;
+  return `${API}?pickupDateFrom=${from}&pickupDateTo=${to}&size=${FEED_SIZE}`;
 }
 
 export async function getOfferFeed(): Promise<OfferFeed> {
@@ -140,10 +153,11 @@ export async function getOfferFeed(): Promise<OfferFeed> {
   try {
     const res = await fetch(feedUrl(now), {
       headers: { Accept: 'application/json' },
-      next: { revalidate: REVALIDATE_SECONDS },
     });
     if (!res.ok) throw new Error(`Movacar API responded ${res.status}`);
-    const offers = parseFeed(await res.json(), now.getTime());
+    const json = await res.json();
+    if ((json.data?.length ?? 0) >= FEED_SIZE) console.warn('Movacar feed hit FEED_SIZE; offers are being cut off');
+    const offers = parseFeed(json, now.getTime());
     return { offers, generated: now.toISOString() };
   } catch (err) {
     // During a background revalidation, throwing keeps the last good page.

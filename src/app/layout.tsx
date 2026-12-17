@@ -14,12 +14,12 @@ const mono = IBM_Plex_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Eurokäfer — €1 camper road trips across Europe',
+  title: 'Eurokäfer: drive a van across Europe for €1',
   description:
-    'Every live Movacar relocation, chained into multi-leg road trips and loops. Pick a start city, see where €1 can take you.',
+    'Say where you live and where you want to go. Eurokäfer finds the rental vans that need driving there, from €1.',
   openGraph: {
-    title: 'Eurokäfer — €1 camper road trips across Europe',
-    description: 'Every live Movacar relocation, chained into multi-leg road trips and loops.',
+    title: 'Eurokäfer: drive a van across Europe for €1',
+    description: 'Say where you live and where you want to go. See the vans that need driving there, from €1.',
     type: 'website',
   },
 };
