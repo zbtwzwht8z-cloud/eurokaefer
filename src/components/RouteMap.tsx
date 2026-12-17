@@ -1,137 +1,37 @@
 'use client';
-// Client-only (loaded via next/dynamic, ssr: false) — MapLibre needs WebGL.
-//
-// What's drawn, and why:
-// - The *network*, not every trip. Trips share legs, so drawing each trip
-//   stacks the same road dozens of times. Each distinct relocation A→B is one
-//   line (width = how many cars run it; dashed = no €1 car on it).
-// - Places as dots sized by how many cars leave from them.
-// - Hovered / selected trip on top, everything else fades back.
+// Client-only (loaded via next/dynamic, ssr: false): MapLibre needs WebGL.
+// Deliberately sparse. While choosing: you, and the cities you can reach
+// with their price. Once you open a trip: only that trip.
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import * as maplibregl from 'maplibre-gl';
-import type { GeoJSONSource, LngLatBoundsLike, Map as MLMap } from 'maplibre-gl';
+import type { GeoJSONSource, Map as MLMap } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import type { Chain, Coord, Leg } from '@/lib/types';
-import type { PlaceInfo } from '@/lib/filters';
+import type { Coord } from '@/lib/types';
+import type { City, Option } from '@/lib/planner';
 import { arc, haversineKm } from '@/lib/geo';
 import { fmtEur } from '@/lib/format';
 
 type Props = {
-  chains: Chain[];
-  selected: { chain: Chain; legs: Leg[] } | null;
-  hoverKey: string | null;
-  places: Map<string, PlaceInfo>;
-  focusPlace: string;
-  onSelect: (key: string) => void;
-  onHover: (key: string | null) => void;
-  onPickPlace: (name: string) => void;
+  home: Coord | null;
+  cities: City[];
+  option: Option | null;
+  hover: string | null;
+  onOpen: (o: Option) => void;
 };
 
-// Keyless vector tiles (CARTO raster tiles now demand an API key).
-// "Liberty" has terrain relief and real colours; softened on load below.
+// Keyless vector tiles, softened on load below.
 const STYLE = 'https://tiles.openfreemap.org/styles/liberty';
-const FONT_BOLD = ['Noto Sans Bold'];
-
-const NET = '#2c4a7c';      // deep blue: routes with a €1 car
-const NET_PAID = '#7b8594'; // grey: routes with only paid cars
-const ACCENT = '#f0521a';   // selection
+const FONT = ['Noto Sans Bold'];
+const ACCENT = '#f0521a';
 const INK = '#16181b';
 
 type FC = GeoJSON.FeatureCollection;
 const EMPTY: FC = { type: 'FeatureCollection', features: [] };
-
-/** [lat,lng] → [lng,lat] for GeoJSON. */
 const ll = (c: Coord): [number, number] => [c[1], c[0]];
-const line = (pts: Coord[]) => ({ type: 'LineString' as const, coordinates: pts.map(ll) });
-
-function networkOf(chains: Chain[]): FC {
-  type Edge = { from: string; to: string; a: Coord; b: Coord; ids: Set<string>; eur1: boolean; min: number; trips: number };
-  const edges = new Map<string, Edge>();
-  for (const c of chains) {
-    for (const v of c.variants) {
-      for (const o of v.offers) {
-        const k = `${o.originName}→${o.destName}`;
-        let e = edges.get(k);
-        if (!e) edges.set(k, (e = { from: o.originName, to: o.destName, a: o.origin, b: o.dest, ids: new Set(), eur1: false, min: Infinity, trips: 0 }));
-        e.ids.add(o.id);
-        if (o.priceEur <= 1) e.eur1 = true;
-        e.min = Math.min(e.min, o.priceEur);
-      }
-    }
-    for (const l of c.legs) {
-      const e = edges.get(`${l.offer.originName}→${l.offer.destName}`);
-      if (e) e.trips++;
-    }
-  }
-  // Fading paid-only routes only helps when there are €1 routes to compare
-  // against; for a small or all-paid result set, draw everything at full
-  // strength so the results are actually visible.
-  const all = [...edges.values()];
-  const fadePaid = all.length > 20 && all.some(e => e.eur1);
-  return {
-    type: 'FeatureCollection',
-    features: all.map(e => ({
-      type: 'Feature',
-      geometry: line(arc(e.a, e.b, 0.14, 32)),
-      properties: {
-        from: e.from, to: e.to, cars: e.ids.size, eur1: e.eur1, min: e.min, trips: e.trips,
-        emph: e.eur1 || !fadePaid,
-        // width multiplier: few routes → bolder; faded paid routes → thinner
-        w: all.length <= 20 ? 1.7 : e.eur1 || !fadePaid ? 1 : 0.7,
-      },
-    })),
-  };
-}
-
-function placesOf(places: Map<string, PlaceInfo>, focus: string): FC {
-  return {
-    type: 'FeatureCollection',
-    features: [...places.values()].map(p => ({
-      type: 'Feature',
-      geometry: { type: 'Point', coordinates: ll(p.coord) },
-      properties: { name: p.name, dep: p.departures, arr: p.arrivals, focus: p.name === focus },
-    })),
-  };
-}
-
-function legsLine(legs: Leg[]): FC {
-  const features: GeoJSON.Feature[] = legs.map(l => ({
-    type: 'Feature', geometry: line(arc(l.offer.origin, l.offer.dest, 0.14, 40)), properties: { kind: 'drive' },
-  }));
-  legs.forEach((l, i) => {
-    const n = legs[i + 1];
-    if (n && haversineKm(l.offer.dest, n.offer.origin) > 2) {
-      features.push({ type: 'Feature', geometry: line([l.offer.dest, n.offer.origin]), properties: { kind: 'hop' } });
-    }
-  });
-  return { type: 'FeatureCollection', features };
-}
-
-function stopsOf(chain: Chain, legs: Leg[]): FC {
-  const stops = [
-    { at: legs[0].offer.origin, name: legs[0].offer.originName },
-    ...legs.map(l => ({ at: l.offer.dest, name: l.offer.destName })),
-  ];
-  return {
-    type: 'FeatureCollection',
-    features: stops.flatMap((s, i) => {
-      const closesLoop = i === stops.length - 1 && chain.isLoop && haversineKm(s.at, stops[0].at) < 3;
-      if (closesLoop) return [];
-      return [{ type: 'Feature' as const, geometry: { type: 'Point' as const, coordinates: ll(s.at) }, properties: { n: String(i + 1), name: s.name } }];
-    }),
-  };
-}
-
-function boundsOf(fc: FC): LngLatBoundsLike | null {
-  let w = 180, s = 90, e = -180, n = -90, any = false;
-  const visit = (c: number[]) => { any = true; w = Math.min(w, c[0]); e = Math.max(e, c[0]); s = Math.min(s, c[1]); n = Math.max(n, c[1]); };
-  for (const f of fc.features) {
-    const g = f.geometry;
-    if (g.type === 'Point') visit(g.coordinates);
-    else if (g.type === 'LineString') g.coordinates.forEach(visit);
-  }
-  return any ? [[w, s], [e, n]] : null;
-}
+const point = (c: Coord, properties: Record<string, unknown>): GeoJSON.Feature =>
+  ({ type: 'Feature', geometry: { type: 'Point', coordinates: ll(c) }, properties });
+const line = (pts: Coord[], kind: string): GeoJSON.Feature =>
+  ({ type: 'Feature', geometry: { type: 'LineString', coordinates: pts.map(ll) }, properties: { kind } });
 
 /** White chevron used as a direction marker along the selected route. */
 function arrowImage(): ImageData {
@@ -152,221 +52,104 @@ function arrowImage(): ImageData {
 // Worker served from /public (see scripts/copy-maplibre-worker.mjs).
 maplibregl.setWorkerUrl('/maplibre/maplibre-gl-worker.mjs');
 
-const reduceMotion = () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
 export default function RouteMap(props: Props) {
   const el = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MLMap | null>(null);
   const ready = useRef(false);
-  const cb = useRef(props);
-  useLayoutEffect(() => { cb.current = props; });
+  const latest = useRef(props);
+  useLayoutEffect(() => { latest.current = props; });
 
-  // ── Create the map once ───────────────────────────────────────────────────
   useEffect(() => {
     if (!el.current || mapRef.current) return;
     const map = new maplibregl.Map({
-      container: el.current,
-      style: STYLE,
-      center: [9, 48.5],
-      zoom: 4.2,
-      minZoom: 2.5,
-      maxZoom: 14,
-      attributionControl: { compact: true },
-      dragRotate: false,
-      pitchWithRotate: false,
-      touchPitch: false,
+      container: el.current, style: STYLE, center: [9.5, 48.5], zoom: 4.3, minZoom: 2.5, maxZoom: 14,
+      attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false, touchPitch: false,
     });
     map.touchZoomRotate.disableRotation();
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
     mapRef.current = map;
 
-    const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 10, className: 'ek-pop', maxWidth: '260px' });
-
     map.on('load', () => {
       soften(map);
-      // Compact attribution starts expanded; collapse it to the ⓘ button so it
-      // doesn't cover stops on small maps (still one tap away).
       el.current?.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show');
-      // Basemap sprites already contain an "arrow" — namespace ours.
       if (!map.hasImage('ek-arrow')) map.addImage('ek-arrow', arrowImage(), { pixelRatio: 2 });
+      for (const id of ['cities', 'home', 'route', 'stops']) map.addSource(id, { type: 'geojson', data: EMPTY });
 
-      for (const id of ['network', 'places', 'hover', 'sel', 'stops']) {
-        map.addSource(id, { type: 'geojson', data: EMPTY });
+      map.addLayer({ id: 'route-train', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'train'], layout: { 'line-cap': 'round' }, paint: { 'line-color': INK, 'line-width': 2.5, 'line-dasharray': [0.5, 2.2] } });
+      map.addLayer({ id: 'route-casing', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'drive'], layout: { 'line-cap': 'round' }, paint: { 'line-color': '#fff', 'line-width': 9 } });
+      map.addLayer({ id: 'route-line', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'drive'], layout: { 'line-cap': 'round' }, paint: { 'line-color': ACCENT, 'line-width': 5 } });
+      map.addLayer({ id: 'route-arrows', type: 'symbol', source: 'route', filter: ['==', ['get', 'kind'], 'drive'], layout: { 'symbol-placement': 'line', 'symbol-spacing': 110, 'icon-image': 'ek-arrow', 'icon-size': 0.9, 'icon-allow-overlap': true } });
+
+      map.addLayer({ id: 'city-dots', type: 'circle', source: 'cities', paint: {
+        'circle-radius': ['case', ['get', 'on'], 10, 7], 'circle-color': ['case', ['get', 'on'], ACCENT, INK],
+        'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+      map.addLayer({ id: 'city-names', type: 'symbol', source: 'cities', layout: {
+        'text-field': ['concat', ['get', 'name'], ' ', ['get', 'price']], 'text-font': FONT, 'text-size': 13, 'text-anchor': 'top',
+        'text-offset': [0, 0.9], 'symbol-sort-key': ['get', 'rank'],
+      }, paint: { 'text-color': INK, 'text-halo-color': '#fff', 'text-halo-width': 2 } });
+      map.addLayer({ id: 'home-dot', type: 'circle', source: 'home', paint: { 'circle-radius': 8, 'circle-color': '#fff', 'circle-stroke-color': INK, 'circle-stroke-width': 4 } });
+      map.addLayer({ id: 'home-name', type: 'symbol', source: 'home', layout: { 'text-field': 'You', 'text-font': FONT, 'text-size': 13, 'text-anchor': 'bottom', 'text-offset': [0, -1], 'text-allow-overlap': true }, paint: { 'text-color': INK, 'text-halo-color': '#fff', 'text-halo-width': 2 } });
+      map.addLayer({ id: 'stop-dots', type: 'circle', source: 'stops', paint: { 'circle-radius': 7, 'circle-color': INK, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
+      map.addLayer({ id: 'stop-names', type: 'symbol', source: 'stops', layout: { 'text-field': ['get', 'name'], 'text-font': FONT, 'text-size': 14, 'text-anchor': 'left', 'text-offset': [1, 0], 'text-allow-overlap': true }, paint: { 'text-color': INK, 'text-halo-color': '#fff', 'text-halo-width': 2 } });
+
+      map.on('mouseenter', 'city-dots', () => { map.getCanvas().style.cursor = 'pointer'; });
+      map.on('mouseleave', 'city-dots', () => { map.getCanvas().style.cursor = ''; });
+      for (const layer of ['city-dots', 'city-names']) {
+        map.on('click', layer, e => {
+          const c = latest.current.cities.find(x => x.name === e.features?.[0]?.properties.name);
+          if (c) latest.current.onOpen(c.options[0]);
+        });
       }
-
-      // Network — under the place dots, width by number of cars.
-      map.addLayer({
-        id: 'net', type: 'line', source: 'network',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': ['case', ['get', 'emph'], NET, NET_PAID],
-          'line-opacity': ['case', ['get', 'emph'], 0.7, 0.22],
-          'line-width': ['interpolate', ['linear'], ['zoom'],
-            4, ['*', ['get', 'w'], ['interpolate', ['linear'], ['get', 'cars'], 1, 1.1, 6, 2.8]],
-            9, ['*', ['get', 'w'], ['interpolate', ['linear'], ['get', 'cars'], 1, 2.4, 6, 5.5]]],
-        },
-      });
-      // Fat invisible line = comfortable hover target.
-      map.addLayer({
-        id: 'net-hit', type: 'line', source: 'network',
-        paint: { 'line-color': '#000', 'line-opacity': 0, 'line-width': 14 },
-      });
-
-      map.addLayer({
-        id: 'hover-casing', type: 'line', source: 'hover',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#ffffff', 'line-width': 7, 'line-opacity': 0.9 },
-      });
-      map.addLayer({
-        id: 'hover-line', type: 'line', source: 'hover',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': INK, 'line-width': 3 },
-      });
-
-      map.addLayer({
-        id: 'sel-hop', type: 'line', source: 'sel', filter: ['==', ['get', 'kind'], 'hop'],
-        layout: { 'line-cap': 'round' },
-        paint: { 'line-color': INK, 'line-width': 2, 'line-dasharray': [0.5, 2.5], 'line-opacity': 0.7 },
-      });
-      map.addLayer({
-        id: 'sel-casing', type: 'line', source: 'sel', filter: ['==', ['get', 'kind'], 'drive'],
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#ffffff', 'line-width': 10 },
-      });
-      map.addLayer({
-        id: 'sel-line', type: 'line', source: 'sel', filter: ['==', ['get', 'kind'], 'drive'],
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': ACCENT, 'line-width': 5 },
-      });
-      map.addLayer({
-        id: 'sel-arrows', type: 'symbol', source: 'sel', filter: ['==', ['get', 'kind'], 'drive'],
-        layout: {
-          'symbol-placement': 'line', 'symbol-spacing': 110, 'icon-image': 'ek-arrow',
-          'icon-size': 0.9, 'icon-allow-overlap': true, 'icon-rotation-alignment': 'map',
-        },
-      });
-
-      // Places — dots sized by departures; labels for real hubs only.
-      map.addLayer({
-        id: 'place-dots', type: 'circle', source: 'places',
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'],
-            4, ['case', ['get', 'focus'], 7, ['interpolate', ['linear'], ['get', 'dep'], 0, 2, 1, 3, 12, 6.5]],
-            9, ['case', ['get', 'focus'], 10, ['interpolate', ['linear'], ['get', 'dep'], 0, 3, 1, 5, 12, 10]]],
-          'circle-color': ['case', ['get', 'focus'], ACCENT, ['>', ['get', 'dep'], 0], '#ffffff', '#e7e9ec'],
-          'circle-stroke-color': ['case', ['get', 'focus'], '#ffffff', NET],
-          'circle-stroke-width': ['case', ['get', 'focus'], 2.5, ['>', ['get', 'dep'], 0], 1.8, 1],
-        },
-      });
-      map.addLayer({
-        id: 'place-labels', type: 'symbol', source: 'places',
-        filter: ['get', 'focus'],
-        layout: {
-          'text-field': ['get', 'name'], 'text-font': FONT_BOLD, 'text-size': 12,
-          'text-offset': [0, 0.9], 'text-anchor': 'top', 'text-optional': true,
-          'symbol-sort-key': ['-', 0, ['get', 'dep']],
-        },
-        paint: { 'text-color': '#2a3340', 'text-halo-color': '#ffffff', 'text-halo-width': 1.6 },
-      });
-
-      // Selected stops on top of everything.
-      map.addLayer({
-        id: 'stop-dots', type: 'circle', source: 'stops',
-        paint: { 'circle-radius': 11, 'circle-color': INK, 'circle-stroke-color': '#ffffff', 'circle-stroke-width': 2.5 },
-      });
-      map.addLayer({
-        id: 'stop-nums', type: 'symbol', source: 'stops',
-        layout: { 'text-field': ['get', 'n'], 'text-font': FONT_BOLD, 'text-size': 11.5, 'text-allow-overlap': true, 'text-ignore-placement': true },
-        paint: { 'text-color': '#ffffff' },
-      });
-      map.addLayer({
-        id: 'stop-names', type: 'symbol', source: 'stops',
-        layout: {
-          'text-field': ['get', 'name'], 'text-font': FONT_BOLD, 'text-size': 13,
-          'text-anchor': 'left', 'text-offset': [1.3, 0], 'text-allow-overlap': true,
-        },
-        paint: { 'text-color': INK, 'text-halo-color': '#ffffff', 'text-halo-width': 2 },
-      });
-
-      // ── Interactions ──────────────────────────────────────────────────────
-      map.on('mouseenter', 'place-dots', () => { map.getCanvas().style.cursor = 'pointer'; });
-      map.on('mousemove', 'place-dots', e => {
-        const p = e.features?.[0]?.properties;
-        if (!p) return;
-        popup.setLngLat(e.lngLat).setHTML(
-          `<b>${esc(p.name)}</b><span>${p.dep} leaving · ${p.arr} arriving</span>` +
-          (p.dep > 0 ? '<em>Click for trips from here</em>' : ''),
-        ).addTo(map);
-      });
-      map.on('mouseleave', 'place-dots', () => { map.getCanvas().style.cursor = ''; popup.remove(); });
-      map.on('click', 'place-dots', e => {
-        const p = e.features?.[0]?.properties;
-        if (p && p.dep > 0) cb.current.onPickPlace(p.name);
-      });
-
-      map.on('mousemove', 'net-hit', e => {
-        if (map.queryRenderedFeatures(e.point, { layers: ['place-dots'] }).length) return;
-        const p = e.features?.[0]?.properties;
-        if (!p) return;
-        popup.setLngLat(e.lngLat).setHTML(
-          `<b>${esc(p.from)} → ${esc(p.to)}</b><span>${p.cars} ${p.cars === 1 ? 'car' : 'cars'} · from ${fmtEur(p.min)}</span>`,
-        ).addTo(map);
-      });
-      map.on('mouseleave', 'net-hit', () => popup.remove());
-
       ready.current = true;
-      const p = cb.current;
-      syncNetwork(map, p);
-      syncPlaces(map, p);
-      syncSelected(map, p);
-      syncHover(map, p);
+      draw(map, latest.current);
+      frame(map, latest.current);
     });
 
-    const ro = new ResizeObserver(() => map.resize());
+    const ro = new ResizeObserver(() => { map.resize(); if (ready.current) frame(map, latest.current); });
     ro.observe(el.current);
-    return () => { ro.disconnect(); popup.remove(); map.remove(); mapRef.current = null; ready.current = false; };
+    return () => { ro.disconnect(); map.remove(); mapRef.current = null; ready.current = false; };
   }, []);
 
-  // ── Keep sources in sync with props ──────────────────────────────────────
-  const live = () => (ready.current ? mapRef.current : null);
-  useEffect(() => { const m = live(); if (m) syncNetwork(m, props); }, [props.chains]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { const m = live(); if (m) syncPlaces(m, props); }, [props.places, props.focusPlace]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { const m = live(); if (m) syncSelected(m, props); }, [props.selected]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { const m = live(); if (m) syncHover(m, props); }, [props.hoverKey, props.selected, props.chains]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { home, cities, option, hover } = props;
+  useEffect(() => { if (ready.current && mapRef.current) draw(mapRef.current, latest.current); }, [home, cities, option, hover]);
+  useEffect(() => { if (ready.current && mapRef.current) frame(mapRef.current, latest.current); }, [home, cities, option]);
 
-  return <div ref={el} className="map" role="region" aria-label="Map of trips" />;
+  return <div ref={el} className="map" role="region" aria-label="Map" />;
 }
 
-// ── Sync: props → map sources ───────────────────────────────────────────────
-
-function syncNetwork(map: MLMap, p: Props) {
-  const fc = networkOf(p.chains);
-  (map.getSource('network') as GeoJSONSource).setData(fc);
-  if (!p.selected) {
-    const b = boundsOf(fc);
-    if (b) map.fitBounds(b, { padding: pad(map, 40), maxZoom: 7, duration: reduceMotion() ? 0 : 700 });
+function draw(map: MLMap, { home, cities, option, hover }: Props) {
+  const set = (id: string, features: GeoJSON.Feature[]) => (map.getSource(id) as GeoJSONSource).setData({ type: 'FeatureCollection', features });
+  set('home', home ? [point(home, {})] : []);
+  if (!option) {
+    set('route', []); set('stops', []);
+    set('cities', cities.map((c, i) => point(c.coord, { name: c.name, price: fmtEur(c.options[0].price), rank: i, on: c.name === hover })));
+    return;
   }
+  set('cities', []);
+  const lines: GeoJSON.Feature[] = [], stops: GeoJSON.Feature[] = [];
+  const first = option.offers[0];
+  if (home && haversineKm(home, first.origin) > 10) lines.push(line([home, first.origin], 'train'));
+  if (!home || haversineKm(home, first.origin) > 10) stops.push(point(first.origin, { name: first.originName }));
+  option.offers.forEach((o, i) => {
+    const prev = option.offers[i - 1];
+    if (prev && haversineKm(prev.dest, o.origin) > 2) lines.push(line([prev.dest, o.origin], 'train'));
+    lines.push(line(arc(o.origin, o.dest, 0.12, 40), 'drive'));
+    stops.push(point(o.dest, { name: o.destName }));
+  });
+  set('route', lines); set('stops', stops);
 }
 
-function syncPlaces(map: MLMap, p: Props) {
-  (map.getSource('places') as GeoJSONSource).setData(placesOf(p.places, p.focusPlace));
-}
-
-function syncHover(map: MLMap, p: Props) {
-  const chain = p.hoverKey && p.hoverKey !== p.selected?.chain.key ? p.chains.find(c => c.key === p.hoverKey) : undefined;
-  (map.getSource('hover') as GeoJSONSource).setData(chain ? legsLine(chain.legs) : EMPTY);
-  fade(map, !!(chain || p.selected));
-}
-
-function syncSelected(map: MLMap, p: Props) {
-  const sel = p.selected;
-  const route = sel ? legsLine(sel.legs) : EMPTY;
-  (map.getSource('sel') as GeoJSONSource).setData(route);
-  (map.getSource('stops') as GeoJSONSource).setData(sel ? stopsOf(sel.chain, sel.legs) : EMPTY);
-  if (sel) {
-    const b = boundsOf(route);
-    if (b) map.fitBounds(b, { padding: pad(map, 64), maxZoom: 9, duration: reduceMotion() ? 0 : 800 });
-  }
+function frame(map: MLMap, { home, cities, option }: Props) {
+  const pts: Coord[] = option ? option.offers.flatMap(o => [o.origin, o.dest]) : cities.slice(0, 30).map(c => c.coord);
+  if (!pts.length) return;
+  if (home) pts.push(home);
+  const lats = pts.map(p => p[0]), lngs = pts.map(p => p[1]);
+  const { width, height } = map.getContainer().getBoundingClientRect();
+  if (width < 50 || height < 50) return;
+  const pad = Math.min(72, Math.round(Math.min(width, height) / 7));
+  map.fitBounds([[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]], {
+    padding: pad, maxZoom: 8, duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 600,
+  });
 }
 
 /** Calm the basemap down so routes are the loudest thing on it. */
@@ -385,21 +168,4 @@ function soften(map: MLMap) {
   for (const id of ['label_city', 'label_city_capital', 'label_town']) paint(id, 'text-color', '#3a4350');
   for (const id of ['label_country_1', 'label_country_2', 'label_country_3']) paint(id, 'text-color', '#6b7480');
   for (const id of ['poi_r1', 'poi_r7', 'poi_r20', 'building-3d']) hide(id);
-}
-
-/** Dim the network + dots while a single trip is in focus. */
-function fade(map: MLMap, focused: boolean) {
-  map.setPaintProperty('net', 'line-opacity', focused ? 0.1 : ['case', ['get', 'emph'], 0.7, 0.22]);
-  map.setPaintProperty('place-dots', 'circle-opacity', focused ? 0.45 : 1);
-  map.setPaintProperty('place-dots', 'circle-stroke-opacity', focused ? 0.45 : 1);
-  map.setPaintProperty('place-labels', 'text-opacity', focused ? 0.35 : 1);
-}
-
-function pad(map: MLMap, max: number): number {
-  const { width } = map.getContainer().getBoundingClientRect();
-  return Math.min(max, Math.round(width / 10));
-}
-
-function esc(s: unknown): string {
-  return String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
 }

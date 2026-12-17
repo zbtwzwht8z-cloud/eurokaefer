@@ -5,6 +5,7 @@
 // `alternative_city` hint ("X (bei Y)" → Y) and a coarse country bbox.
 
 import type { Coord } from './types';
+import { haversineKm } from './geo';
 
 type PlaceDef = [name: string, country: string];
 
@@ -59,6 +60,91 @@ const STATIONS: Record<string, PlaceDef> = {
   'Göteborgs Stad': ['Gothenburg', 'SE'], 'Stockholm': ['Stockholm', 'SE'],
   'Staffanstorps kommun': ['Malmö', 'SE'], 'Skedsmo': ['Oslo', 'NO'],
   'Split': ['Split', 'HR'], 'Zagreb': ['Zagreb', 'HR'], 'Warszawa': ['Warsaw', 'PL'],
+  // Added 2026-12, when the feed grew to ~200 stations
+  'Altenburg': ['Altenburg', 'DE'],
+  'Amberg': ['Amberg', 'DE'],
+  'Ansbach': ['Ansbach', 'DE'],
+  'Backnang': ['Backnang', 'DE'],
+  'Bamberg': ['Bamberg', 'DE'],
+  'Bautzen': ['Bautzen', 'DE'],
+  'Bayreuth': ['Bayreuth', 'DE'],
+  'Bergkamen': ['Bergkamen', 'DE'],
+  'Bottrop': ['Bottrop', 'DE'],
+  'Chemnitz': ['Chemnitz', 'DE'],
+  'Cottbus': ['Cottbus', 'DE'],
+  'Crailsheim': ['Crailsheim', 'DE'],
+  'Diez': ['Diez', 'DE'],
+  'Dillenburg': ['Dillenburg', 'DE'],
+  'Eisenach': ['Eisenach', 'DE'],
+  'Erlangen': ['Erlangen', 'DE'],
+  'Freiberg': ['Freiberg', 'DE'],
+  'Friedrichshafen': ['Friedrichshafen', 'DE'],
+  'Fulda': ['Fulda', 'DE'],
+  'Fürth': ['Fürth', 'DE'],
+  'Gera': ['Gera', 'DE'],
+  'Göppingen': ['Göppingen', 'DE'],
+  'Göttingen': ['Göttingen', 'DE'],
+  'Hagen': ['Hagen', 'DE'],
+  'Halle': ['Halle', 'DE'],
+  'Heide': ['Heide', 'DE'],
+  'Heidelberg': ['Heidelberg', 'DE'],
+  'Heilbronn': ['Heilbronn', 'DE'],
+  'Homburg': ['Homburg', 'DE'],
+  'Hoyerswerda': ['Hoyerswerda', 'DE'],
+  'Idar-Oberstein': ['Idar-Oberstein', 'DE'],
+  'Iserlohn': ['Iserlohn', 'DE'],
+  'Karlsruhe': ['Karlsruhe', 'DE'],
+  'Kempten': ['Kempten', 'DE'],
+  'Künzelsau': ['Künzelsau', 'DE'],
+  'Lindau': ['Lindau', 'DE'],
+  'Lingen': ['Lingen', 'DE'],
+  'Ludwigsburg': ['Ludwigsburg', 'DE'],
+  'Lünen': ['Lünen', 'DE'],
+  'Magdeburg': ['Magdeburg', 'DE'],
+  'Merseburg': ['Merseburg', 'DE'],
+  'Neumarkt': ['Neumarkt', 'DE'],
+  'Neuwied': ['Neuwied', 'DE'],
+  'Nordhausen': ['Nordhausen', 'DE'],
+  'Oberhausen': ['Oberhausen', 'DE'],
+  'Osnabrück': ['Osnabrück', 'DE'],
+  'Paderborn': ['Paderborn', 'DE'],
+  'Pirmasens': ['Pirmasens', 'DE'],
+  'Plauen': ['Plauen', 'DE'],
+  'Recklinghausen': ['Recklinghausen', 'DE'],
+  'Reutlingen': ['Reutlingen', 'DE'],
+  'Salzgitter': ['Salzgitter', 'DE'],
+  'Schwarzenberg': ['Schwarzenberg', 'DE'],
+  'Schweinfurt': ['Schweinfurt', 'DE'],
+  'Siegen': ['Siegen', 'DE'],
+  'Sindelfingen': ['Sindelfingen', 'DE'],
+  'Tübingen': ['Tübingen', 'DE'],
+  'Ulm': ['Ulm', 'DE'],
+  'Waiblingen': ['Waiblingen', 'DE'],
+  'Weiden': ['Weiden', 'DE'],
+  'Wetzlar': ['Wetzlar', 'DE'],
+  'Würzburg': ['Würzburg', 'DE'],
+  'Zeitz': ['Zeitz', 'DE'],
+  'Zella-Mehlis': ['Zella-Mehlis', 'DE'],
+  'Zwickau': ['Zwickau', 'DE'],
+  'Esslingen am Neckar': ['Esslingen', 'DE'],
+  'Ettlingenweier': ['Karlsruhe', 'DE'],
+  'Geislingen an der Steige': ['Geislingen', 'DE'],
+  'Hannover Flughafen': ['Hanover Airport', 'DE'],
+  'Koblenz am Rhein': ['Koblenz', 'DE'],
+  'Lauf an der Pegnitz': ['Nuremberg', 'DE'],
+  'Mülheim an der Ruhr': ['Mülheim', 'DE'],
+  'Offenbach am Main': ['Offenbach', 'DE'],
+  'Rottendorf': ['Würzburg', 'DE'],
+  'Schwäbisch Hall': ['Schwäbisch Hall', 'DE'],
+  'St Wendel': ['St. Wendel', 'DE'],
+  'Stuttgart Flughafen': ['Stuttgart Airport', 'DE'],
+  'Alcalá de Henares': ['Madrid', 'ES'],
+  'Bilbao': ['Bilbao', 'ES'],
+  'Granadilla de Abona': ['Tenerife', 'ES'],
+  'Broxburn': ['Edinburgh', 'GB'],
+  'Edinburgh': ['Edinburgh', 'GB'],
+  'London': ['London', 'GB'],
+  'Paradiso': ['Lugano', 'CH'],
 };
 
 export const COUNTRY_NAMES: Record<string, string> = {
@@ -68,38 +154,41 @@ export const COUNTRY_NAMES: Record<string, string> = {
   GB: 'United Kingdom', IE: 'Ireland', HU: 'Hungary',
 };
 
-// Coarse fallback only — small countries first so they win border overlaps.
-const BBOXES: Array<[string, number, number, number, number]> = [
-  // code, minLat, maxLat, minLng, maxLng
-  ['LU', 49.45, 50.18, 5.73, 6.53], ['CH', 45.82, 47.81, 5.96, 10.49],
-  ['BE', 49.5, 51.5, 2.54, 6.4], ['NL', 50.75, 53.56, 3.36, 7.23],
-  ['SI', 45.42, 46.88, 13.38, 16.61], ['AT', 46.37, 49.02, 9.53, 17.16],
-  ['DK', 54.56, 57.75, 8.07, 12.69], ['CZ', 48.55, 51.06, 12.09, 18.86],
-  ['PT', 36.96, 42.15, -9.5, -6.19], ['IE', 51.42, 55.39, -10.48, -5.99],
-  ['HR', 42.39, 46.55, 13.49, 19.45], ['GB', 49.9, 58.7, -8.2, 1.77],
-  ['DE', 47.27, 55.06, 5.87, 15.04], ['FR', 42.33, 51.09, -4.8, 8.23],
-  ['IT', 36.62, 47.09, 6.63, 18.52], ['ES', 36.0, 43.79, -9.3, 3.32],
-  ['PL', 49.0, 54.84, 14.12, 24.15], ['SE', 55.34, 69.06, 11.1, 24.17],
-  ['NO', 57.96, 71.18, 4.65, 31.08], ['HU', 45.74, 48.59, 16.11, 22.9],
-];
-
-function countryByCoord([lat, lng]: Coord): string {
-  for (const [code, a, b, c, d] of BBOXES) {
-    if (lat >= a && lat <= b && lng >= c && lng <= d) return code;
-  }
-  return '';
+/** Country of a station town we have an explicit entry for. */
+export function knownCountry(city: string): string {
+  return STATIONS[city]?.[1] ?? '';
 }
 
 export type Place = { name: string; town: string; country: string };
 
 /** Resolve a Movacar station to a display place. */
-export function resolvePlace(city: string, alternative: string | undefined, coord: Coord): Place {
+export function resolvePlace(city: string, alternative: string | undefined, coord: Coord, known: Array<[Coord, string]>): Place {
   const def = STATIONS[city];
   if (def) return { name: def[0], town: city, country: def[1] };
   // "Aach (bei Konstanz)" → Konstanz; "Wien Süd" stays as-is.
   const bei = alternative?.match(/\((?:bei|near)\s+([^)]+)\)/i)?.[1]?.trim();
-  return { name: bei || city, town: city, country: countryByCoord(coord) };
+  return { name: bei || city, town: city, country: nearest(coord, known) };
 }
+
+function nearest(coord: Coord, known: Array<[Coord, string]>): string {
+  let best = '', km = Infinity;
+  for (const [c, country] of known) {
+    const d = haversineKm(coord, c);
+    if (d < km) { km = d; best = country; }
+  }
+  return best;
+}
+
+// Bigger cities without a depot, so people can still type where they live.
+export const HOMETOWNS: Array<[name: string, coord: Coord]> = [
+  ['Darmstadt', [49.87, 8.65]], ['Gelsenkirchen', [51.52, 7.1]], ['Gießen', [50.58, 8.67]],
+  ['Hamm', [51.68, 7.82]], ['Herne', [51.54, 7.22]], ['Hildesheim', [52.15, 9.95]],
+  ['Ingolstadt', [48.77, 11.42]], ['Krefeld', [51.33, 6.56]], ['Leverkusen', [51.03, 6.98]],
+  ['Mönchengladbach', [51.19, 6.44]], ['Moers', [51.45, 6.63]], ['Neuss', [51.2, 6.69]],
+  ['Passau', [48.57, 13.46]], ['Potsdam', [52.4, 13.06]], ['Remscheid', [51.18, 7.19]],
+  ['Rostock', [54.09, 12.1]], ['Saarbrücken', [49.23, 7.0]], ['Schwerin', [53.63, 11.41]],
+  ['Wiesbaden', [50.08, 8.24]], ['Witten', [51.44, 7.35]], ['Wuppertal', [51.26, 7.15]],
+];
 
 export function countryName(code: string): string {
   return COUNTRY_NAMES[code] ?? code;

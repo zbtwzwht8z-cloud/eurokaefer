@@ -1,230 +1,179 @@
 'use client';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import Link from 'next/link';
-import type { OfferFeed } from '@/lib/types';
-import { variantLegs } from '@/lib/types';
-import { runEngine, DEFAULT_ENGINE } from '@/lib/engine';
-import {
-  applyFilters, DEFAULT_FILTERS, filtersFromParams, filtersToParams, placeIndex, type Filters,
-} from '@/lib/filters';
-import { fmtAgo, fmtDay } from '@/lib/format';
-import { countryName } from '@/lib/places';
-import { loadJSON, saveJSON, useSaved } from '@/lib/storage';
-import Logo from './Logo';
-import SearchBar from './SearchBar';
-import TripList from './TripList';
-import TripDetail from './TripDetail';
+import type { Coord, OfferFeed } from '@/lib/types';
+import { optionById, plan, type Option } from '@/lib/planner';
+import { HOMETOWNS } from '@/lib/places';
+import { fmtAgo } from '@/lib/format';
+import { loadJSON, saveJSON } from '@/lib/storage';
+import Search, { DEFAULT_ASK, type Ask } from './Search';
+import Results from './Results';
+import Plan from './Plan';
 
-const RouteMap = dynamic(() => import('./RouteMap'), {
-  ssr: false,
-  loading: () => <div className="map-loading" aria-hidden />,
-});
+const RouteMap = dynamic(() => import('./RouteMap'), { ssr: false });
 
-const PAGE = 80;          // list rows per "show more"
+type Saved = { id: string; title: string; url: string };
+const DAY = 86_400_000;
 
 export default function App({ feed }: { feed: OfferFeed }) {
-  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const [ask, setAsk] = useState<Ask>(DEFAULT_ASK);
+  const [tripId, setTripId] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
-  // Server render uses the feed time; the client switches to real "now".
   const [nowMs, setNowMs] = useState(() => Date.parse(feed.generated));
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [variant, setVariant] = useState(0);
-  const [hoverKey, setHoverKey] = useState<string | null>(null);
-  const [tab, setTab] = useState<'results' | 'saved'>('results');
-  // Pagination resets whenever the list changes (derived, not an effect).
-  const [page, setPage] = useState<{ of: unknown; limit: number }>({ of: null, limit: PAGE });
-  const [searchOpen, setSearchOpen] = useState(false);   // mobile: search collapsed to a summary
-  const [saved, toggleSaved] = useSaved();
-  const listScroll = useRef({ panel: 0, page: 0 });
-  const listRef = useRef<HTMLDivElement>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const [saved, setSaved] = useState<Saved[]>([]);
+  const panel = useRef<HTMLDivElement>(null);
+  const listScroll = useRef(0);
 
-  // ── URL / localStorage ⇄ state ───────────────────────────────────────────
-  // The page is static (ISR), so URL and localStorage can only be read after
-  // hydration. This one-time sync from browser state is deliberate.
-  /* eslint-disable react-hooks/set-state-in-effect */
+  // ── URL ⇄ state. Opening a trip is a real history entry, so the phone's
+  //    back button returns to the list. ────────────────────────────────────
+  const readUrl = useCallback(() => {
+    const p = new URLSearchParams(window.location.search);
+    setAsk(p.size ? fromParams(p) : { ...DEFAULT_ASK, from: loadJSON<string>('ek:home') ?? '' });
+    setTripId(p.get('trip'));
+  }, []);
+
+  /* eslint-disable react-hooks/set-state-in-effect -- the page is static, so browser state is only readable after hydration */
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    // Any URL state (a shared search or a shared trip) wins over the last
-    // search remembered in this browser — a friend's trip link must not be
-    // filtered by your own "€1 only" or it could look unavailable.
-    const stored = params.size > 0 ? undefined : loadJSON<Partial<Filters>>('ek:filters');
-    setFilters(filtersFromParams(params, { ...DEFAULT_FILTERS, ...stored }));
-    setSelectedKey(params.get('trip'));
+    readUrl();
+    setSaved(loadJSON<Saved[]>('ek:trips') ?? []);
     setNowMs(Date.now());
     setReady(true);
-    const t = setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => clearInterval(t);
-  }, []);
+    window.addEventListener('popstate', readUrl);
+    return () => window.removeEventListener('popstate', readUrl);
+  }, [readUrl]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  useEffect(() => {
-    if (!ready) return;
-    const params = filtersToParams(filters);
-    if (selectedKey) params.set('trip', selectedKey);
-    const qs = params.toString();
-    window.history.replaceState(null, '', qs ? `?${qs}` : window.location.pathname);
-    saveJSON('ek:filters', filters);
-  }, [filters, selectedKey, ready]);
+  const go = useCallback((next: Ask, trip: string | null, push: boolean) => {
+    const qs = toParams(next, trip).toString();
+    window.history[push ? 'pushState' : 'replaceState'](null, '', qs ? `?${qs}` : window.location.pathname);
+    setAsk(next);
+    setTripId(trip);
+  }, []);
 
-  // ── Engine + filtering (deferred so controls never feel sluggish) ────────
-  const deferred = useDeferredValue(filters);
-  const stale = deferred !== filters;
-  // Engine "now" only moves in whole minutes to avoid recomputing every tick.
-  const engineNow = Math.floor(nowMs / 60_000) * 60_000;
+  const change = useCallback((patch: Partial<Ask>) => {
+    const next = { ...ask, ...patch };
+    if (patch.from !== undefined) saveJSON('ek:home', patch.from);
+    go(next, null, false);
+  }, [ask, go]);
 
-  const places = useMemo(() => placeIndex(feed.offers), [feed.offers]);
-  const engine = useMemo(
-    () => runEngine(feed.offers, {
-      ...DEFAULT_ENGINE,
-      eur1Only: deferred.eur1,
-      maxLegs: deferred.legs,
-      maxTripDays: deferred.days,
-      dateFrom: deferred.dateFrom || undefined,
-      dateTo: deferred.dateTo || undefined,
-      nowMs: engineNow,
-    }),
-    [feed.offers, deferred.eur1, deferred.legs, deferred.days, deferred.dateFrom, deferred.dateTo, engineNow],
-  );
-  const byKey = useMemo(() => new Map(engine.chains.map(c => [c.key, c])), [engine.chains]);
-  const results = useMemo(() => applyFilters(engine.chains, deferred, places), [engine.chains, deferred, places]);
-  const savedChains = useMemo(
-    () => [...saved].map(k => byKey.get(k)).filter((c): c is NonNullable<typeof c> => !!c),
-    [saved, byKey],
-  );
-  const list = tab === 'saved' ? savedChains : results;
-  const selected = selectedKey ? byKey.get(selectedKey) ?? null : null;
-  const selectedLegs = useMemo(
-    () => (selected ? (selected.variants[variant] ? variantLegs(selected.variants[variant]) : selected.legs) : null),
-    [selected, variant],
-  );
+  // ── Answers ──────────────────────────────────────────────────────────────
+  const coords = useMemo(() => {
+    const m = new Map<string, Coord>(HOMETOWNS);
+    for (const o of feed.offers) { m.set(o.originName, o.origin); if (!m.has(o.destName)) m.set(o.destName, o.dest); }
+    return m;
+  }, [feed.offers]);
 
-  const listId = tab === 'saved' ? 'saved' : deferred;
-  const limit = page.of === listId ? page.limit : PAGE;
+  const home = useMemo<Coord | null>(() => {
+    if (ask.from.startsWith('here:')) {
+      const [a, b] = ask.from.slice(5).split(',').map(Number);
+      return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+    }
+    return coords.get(ask.from) ?? null;
+  }, [ask.from, coords]);
 
-  // ── Navigation ───────────────────────────────────────────────────────────
-  const open = useCallback((key: string) => {
-    listScroll.current = { panel: listRef.current?.scrollTop ?? 0, page: window.scrollY };
-    // Show the canonical (widest-window) variant first.
-    setVariant(byKey.get(key)?.canonical ?? 0);
-    setSelectedKey(key);
-    setHoverKey(null);
-    setSearchOpen(false);
-  }, [byKey]);
+  const q = useDeferredValue(ask);
+  const cities = useMemo(() => {
+    if (!home || !q.to) return [];
+    const day = q.day ? Date.parse(`${q.day}T00:00:00+01:00`) : NaN;
+    return plan(feed.offers, {
+      home, to: q.to, round: q.round, within: q.within, oneVan: q.oneVan, eur1: q.eur1, campers: q.campers, nowMs,
+      ...(Number.isFinite(day) ? { earliest: day - 2 * DAY, latest: day + 3 * DAY } : {}),
+    });
+  }, [feed.offers, home, q, nowMs]);
+
+  const option = useMemo(() => (tripId ? optionById(tripId, feed.offers, home, nowMs) : null), [tripId, feed.offers, home, nowMs]);
+  const others = useMemo(() => cities.find(c => c.options.some(o => o.id === tripId))?.options.filter(o => o.id !== tripId) ?? [], [cities, tripId]);
+
+  const open = useCallback((o: Option) => {
+    if (!tripId) listScroll.current = panel.current?.scrollTop || window.scrollY;
+    go(ask, o.id, !tripId);
+    setHover(null);
+    requestAnimationFrame(() => { panel.current?.scrollTo(0, 0); if (window.matchMedia('(max-width: 860px)').matches) window.scrollTo(0, 0); });
+  }, [ask, go, tripId]);
 
   const back = useCallback(() => {
-    setSelectedKey(null);
-    requestAnimationFrame(() => {
-      if (listRef.current) listRef.current.scrollTop = listScroll.current.panel;
-      if (window.matchMedia('(max-width: 860px)').matches) window.scrollTo(0, listScroll.current.page);
-    });
-  }, []);
+    go(ask, null, false);
+    requestAnimationFrame(() => { panel.current?.scrollTo(0, listScroll.current); if (window.matchMedia('(max-width: 860px)').matches) window.scrollTo(0, listScroll.current); });
+  }, [ask, go]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && selectedKey && !(e.target instanceof HTMLInputElement)) back();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [selectedKey, back]);
+  function toggleSave() {
+    if (!option) return;
+    const title = `${option.offers[0].originName} to ${option.offers.map(o => o.destName).join(', ')}`;
+    const next = saved.some(s => s.id === option.id) ? saved.filter(s => s.id !== option.id) : [{ id: option.id, title, url: window.location.search }, ...saved];
+    setSaved(next);
+    saveJSON('ek:trips', next);
+  }
 
-  const update = useCallback((patch: Partial<Filters>) => {
-    setFilters(f => ({ ...f, ...patch }));
-    setSelectedKey(null);
-    setTab('results');
-  }, []);
-
-  const pickPlace = useCallback((name: string) => update({ from: name }), [update]);
-
-  const mapSelected = useMemo(
-    () => (selected && selectedLegs ? { chain: selected, legs: selectedLegs } : null),
-    [selected, selectedLegs],
-  );
+  const asked = !!home && !!ask.to;
+  const inTrip = !!tripId && ready;
 
   return (
-    <div className="app">
-      <header className={'bar' + (searchOpen ? ' is-open' : '')}>
-        <Link className="brand" href="/" aria-label="Eurokäfer home">
-          <Logo size={28} />
-        </Link>
-        <button className="search-summary" onClick={() => setSearchOpen(o => !o)} aria-expanded={searchOpen}>
-          <span className="search-summary-route">
-            {filters.from || 'Anywhere'} <span className="arrow">→</span> {filters.to.startsWith('country:') ? countryName(filters.to.slice(8)) : filters.to || 'Anywhere'}
-          </span>
-          <span className="search-summary-sub">
-            {filters.dateFrom || filters.dateTo
-              ? `${filters.dateFrom ? fmtDay(filters.dateFrom) : 'now'} – ${filters.dateTo ? fmtDay(filters.dateTo) : 'any time'}`
-              : 'Any dates'}
-            {' · '}{searchOpen ? 'Done' : 'Edit'}
-          </span>
-        </button>
-        <SearchBar filters={filters} places={places} onChange={update} today={new Date(engineNow).toISOString().slice(0, 10)} />
-        <div className="bar-status" title={`Movacar feed fetched ${new Date(feed.generated).toUTCString()}`}>
-          {feed.error ? 'Movacar unreachable' : <>
-            <b>{engine.stats.offers}</b> live offers · {ready ? fmtAgo(feed.generated, nowMs) : 'live'}
-          </>}
-        </div>
-      </header>
+    <div className={'app' + (inTrip ? ' in-trip' : asked ? ' asked' : '')}>
+      <div className="panel" ref={panel}>
+        {/* Plain link: a fresh start, state included */}
+        {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+        <a className="brand" href="/"><span aria-hidden>🚐</span> Eurokäfer</a>
 
-      <main className="main">
-        <section className="panel" aria-label="Trips">
-          <div ref={listRef} className="pane" hidden={!!selected}>
-            <TripList
-              chains={list}
-              limit={limit}
-              onMore={() => setPage({ of: listId, limit: limit + PAGE })}
-              tab={tab}
-              onTab={t => { setTab(t); setSelectedKey(null); }}
-              savedCount={saved.size}
-              saved={saved}
-              onToggleSave={toggleSaved}
-              filters={filters}
-              onChange={update}
-              hoverKey={hoverKey}
-              onHover={setHoverKey}
-              onOpen={open}
-              stale={stale}
-              stats={engine.stats}
-              feedError={feed.error}
-            />
-          </div>
-          {selected && selectedLegs && (
-            <div className="pane" key={selected.key}>
-              <TripDetail
-                chain={selected}
-                legs={selectedLegs}
-                variant={variant}
-                onVariant={setVariant}
-                onBack={back}
-                isSaved={saved.has(selected.key)}
-                onToggleSave={() => toggleSaved(selected.key)}
-              />
+        {inTrip ? (
+          option ? (
+            <Plan key={option.id} option={option} home={home} round={ask.round} others={others} onOpen={open} onBack={back} saved={saved.some(s => s.id === option.id)} onSave={toggleSave} />
+          ) : (
+            <div className="nothing">
+              <h1>This trip is gone</h1>
+              <p>Someone booked one of the vans, or its dates have passed.</p>
+              <div className="quick"><button className="chip" onClick={back}>See what’s available now</button></div>
             </div>
-          )}
-          {selectedKey && !selected && ready && (
-            <div className="pane">
-              <div className="gone">
-                <p><b>That trip isn’t available any more.</b></p>
-                <p>Its offers were booked or expired. Here’s everything that’s live right now.</p>
-                <button className="btn" onClick={back}>Show all trips</button>
-              </div>
-            </div>
-          )}
-        </section>
-
-        <div className="mapwrap">
-          <RouteMap
-            chains={list}
-            selected={mapSelected}
-            hoverKey={hoverKey}
-            places={places}
-            focusPlace={filters.from}
-            onSelect={open}
-            onHover={setHoverKey}
-            onPickPlace={pickPlace}
-          />
-        </div>
-      </main>
+          )
+        ) : (
+          <>
+            {!asked && (
+              <header className="intro">
+                <h1>Drive a van across Europe for €1</h1>
+                <p>Rental companies need their vans moved between cities. You drive one there, pay €1 or so plus fuel, and get a few days with it.</p>
+              </header>
+            )}
+            <Search ask={ask} offers={feed.offers} today={new Date(nowMs).toISOString().slice(0, 10)} onChange={change} />
+            {asked && <Results ask={ask} cities={cities} onOpen={open} onHover={setHover} onChange={change} />}
+            {!asked && saved.length > 0 && (
+              <section className="saved">
+                <h2>Saved trips</h2>
+                <ul>{saved.map(s => <li key={s.id}><a href={`/${s.url}`}>{s.title}</a></li>)}</ul>
+              </section>
+            )}
+            <footer className="foot">
+              {feed.error ? 'Movacar isn’t answering right now. Try again in a few minutes.' : `${feed.offers.length} vans from Movacar, updated ${ready ? fmtAgo(feed.generated, nowMs) : 'just now'}.`} Not affiliated with Movacar.
+            </footer>
+          </>
+        )}
+      </div>
+      <div className="mapwrap">
+        <RouteMap home={home} cities={inTrip ? [] : cities} option={inTrip ? option : null} hover={hover} onOpen={open} />
+      </div>
     </div>
   );
+}
+
+function toParams(a: Ask, trip: string | null): URLSearchParams {
+  const p = new URLSearchParams();
+  if (a.from) p.set('from', a.from);
+  if (a.to) p.set('to', a.to);
+  if (a.round) p.set('back', '1');
+  if (a.day) p.set('day', a.day);
+  if (a.within !== DEFAULT_ASK.within) p.set('within', String(a.within));
+  if (a.oneVan) p.set('onevan', '1');
+  if (a.eur1) p.set('eur1', '1');
+  if (a.campers) p.set('campers', '1');
+  if (trip) p.set('trip', trip);
+  return p;
+}
+
+function fromParams(p: URLSearchParams): Ask {
+  const within = Number(p.get('within'));
+  return {
+    from: p.get('from') ?? '', to: p.get('to') ?? '', round: p.get('back') === '1',
+    day: /^\d{4}-\d{2}-\d{2}$/.test(p.get('day') ?? '') ? p.get('day')! : '',
+    within: [50, 200, 400].includes(within) ? within : DEFAULT_ASK.within,
+    oneVan: p.get('onevan') === '1', eur1: p.get('eur1') === '1', campers: p.get('campers') === '1',
+  };
 }
