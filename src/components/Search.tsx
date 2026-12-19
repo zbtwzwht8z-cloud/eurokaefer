@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowUpDown, LocateFixed } from 'lucide-react';
 import type { Offer } from '@/lib/types';
-import { countryName, HOMETOWNS } from '@/lib/places';
+import { countryName, HOMETOWNS, otherNames } from '@/lib/places';
 import PlaceInput, { type PlaceOption } from './PlaceInput';
 
 export type Ask = {
@@ -35,7 +35,7 @@ export default function Search({ ask, offers, today, onChange }: Props) {
   const [locating, setLocating] = useState<'idle' | 'busy' | 'failed'>('idle');
 
   const fromOptions = useMemo<PlaceOption[]>(() => {
-    const towns = new Map<string, Set<string>>(HOMETOWNS.map(([n]) => [n, new Set<string>()]));
+    const towns = new Map<string, Set<string>>(HOMETOWNS.map(([n]) => [n, new Set(otherNames(n))]));
     for (const o of offers) {
       if (!towns.has(o.originName)) towns.set(o.originName, new Set());
       towns.get(o.originName)!.add(o.originTown);
