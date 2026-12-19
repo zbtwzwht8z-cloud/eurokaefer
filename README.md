@@ -18,6 +18,9 @@ driving there, from €1. Public, no accounts. **https://eurokaefer.vercel.app**
 - **UI**: three steps, `Search` → `Results` (one card per city) → `Plan`
   (numbered steps). State lives in the URL; opening a trip is a history entry.
   The map only shows the cities you can reach, or the one trip you opened.
+- **Claude connector**: `/mcp` is a public, read-only MCP server
+  (`src/app/mcp/route.ts`, `src/lib/mcp-tools.ts`) using the same planner. Add
+  `https://eurokaefer.vercel.app/mcp` as a custom connector in Claude.
 
 ## Develop
 

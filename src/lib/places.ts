@@ -179,8 +179,24 @@ function nearest(coord: Coord, known: Array<[Coord, string]>): string {
   return best;
 }
 
-// Bigger cities without a depot, so people can still type where they live.
+/** Other names for a place we show: "Cologne" → ["Köln", …]. */
+export function otherNames(name: string): string[] {
+  return Object.keys(STATIONS).filter(town => STATIONS[town][0] === name && town !== name);
+}
+
+// Cities people can always start from, whether or not a van leaves there today.
 export const HOMETOWNS: Array<[name: string, coord: Coord]> = [
+  ['Aachen', [50.78, 6.08]], ['Berlin', [52.52, 13.4]], ['Bielefeld', [52.02, 8.53]],
+  ['Bochum', [51.48, 7.22]], ['Bonn', [50.73, 7.1]], ['Braunschweig', [52.27, 10.52]],
+  ['Bremen', [53.08, 8.8]], ['Cologne', [50.94, 6.96]], ['Dortmund', [51.51, 7.47]],
+  ['Dresden', [51.05, 13.74]], ['Duisburg', [51.43, 6.76]], ['Düsseldorf', [51.23, 6.78]],
+  ['Erfurt', [50.98, 11.03]], ['Essen', [51.46, 7.01]], ['Frankfurt', [50.11, 8.68]],
+  ['Freiburg', [47.99, 7.85]], ['Hamburg', [53.55, 9.99]], ['Hanover', [52.37, 9.73]],
+  ['Karlsruhe', [49.01, 8.4]], ['Kassel', [51.31, 9.48]], ['Kiel', [54.32, 10.12]],
+  ['Leipzig', [51.34, 12.37]], ['Mainz', [49.99, 8.25]], ['Mannheim', [49.49, 8.47]],
+  ['Marburg', [50.8, 8.77]], ['Munich', [48.14, 11.58]], ['Münster', [51.96, 7.63]],
+  ['Nuremberg', [49.45, 11.08]], ['Stuttgart', [48.78, 9.18]],
+  ['Vienna', [48.21, 16.37]], ['Zurich', [47.38, 8.54]],
   ['Darmstadt', [49.87, 8.65]], ['Gelsenkirchen', [51.52, 7.1]], ['Gießen', [50.58, 8.67]],
   ['Hamm', [51.68, 7.82]], ['Herne', [51.54, 7.22]], ['Hildesheim', [52.15, 9.95]],
   ['Ingolstadt', [48.77, 11.42]], ['Krefeld', [51.33, 6.56]], ['Leverkusen', [51.03, 6.98]],
